@@ -24,6 +24,8 @@ export interface VoiceNoteRecord {
 
 export interface VoiceNoteStore {
   list(recipeId: string): Promise<VoiceNoteRecord[]>;
+  /** Every voice note on this device (used by the optional ZIP backup). */
+  listAll(): Promise<VoiceNoteRecord[]>;
   put(note: VoiceNoteRecord): Promise<void>;
   remove(id: string): Promise<void>;
 }
@@ -126,6 +128,9 @@ export function createMemoryVoiceStore(seed: VoiceNoteRecord[] = []): VoiceNoteS
         .filter((n) => n.recipeId === recipeId)
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     },
+    async listAll() {
+      return [...map.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    },
     async put(note) {
       map.set(note.id, note);
     },
@@ -166,6 +171,16 @@ export function createIndexedDbVoiceStore(): VoiceNoteStore {
         const tx = db.transaction(VOICE_STORE_NAME, 'readonly');
         const all = (await request(tx.objectStore(VOICE_STORE_NAME).getAll())) as VoiceNoteRecord[];
         return all.filter((n) => n.recipeId === recipeId).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      } finally {
+        db.close();
+      }
+    },
+    async listAll() {
+      const db = await openVoiceDb();
+      try {
+        const tx = db.transaction(VOICE_STORE_NAME, 'readonly');
+        const all = (await request(tx.objectStore(VOICE_STORE_NAME).getAll())) as VoiceNoteRecord[];
+        return all.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
       } finally {
         db.close();
       }
@@ -222,7 +237,12 @@ export async function saveVoiceNote(
   input: { recipeId: string; prompt: string; author: string; blob: Blob; durationMs: number },
   store: VoiceNoteStore = getVoiceStore()
 ): Promise<{ ok: true; note: VoiceNoteRecord } | { ok: false; reason: string }> {
-  const existing = await store.list(input.recipeId);
+  let existing: VoiceNoteRecord[];
+  try {
+    existing = await store.list(input.recipeId);
+  } catch {
+    return { ok: false, reason: 'Could not check the voice notes saved on this device. Try again, or type the memory instead.' };
+  }
   const check = validateVoiceNote({ blob: input.blob, durationMs: input.durationMs }, existing.length);
   if (!check.ok) return check;
   const note: VoiceNoteRecord = {
