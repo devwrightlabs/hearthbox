@@ -220,17 +220,26 @@ export function CookModeModal({
           <button
             type="button"
             onClick={() => setKeepAwake((on) => !on)}
-            aria-pressed={keepAwake}
-            aria-label="Keep Screen Awake"
-            className={keepAwake
-                ? 'inline-flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-full bg-[#F3C969] px-4 text-sm font-bold text-[#2C221E]'
-                : 'inline-flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-full bg-white/10 px-4 text-sm font-bold text-white'}
+            disabled={wakeStatus === 'unsupported'}
+            aria-pressed={wakeStatus === 'unsupported' ? false : keepAwake}
+            aria-label={wakeStatus === 'unsupported' ? 'Keep Screen Awake unavailable' : 'Keep Screen Awake'}
+            className={
+              wakeStatus === 'unsupported'
+                ? 'inline-flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-full bg-white/10 px-4 text-sm font-bold text-white/70 disabled:cursor-not-allowed'
+                : keepAwake
+                  ? 'inline-flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-full bg-[#F3C969] px-4 text-sm font-bold text-[#2C221E]'
+                  : 'inline-flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-full bg-white/10 px-4 text-sm font-bold text-white'
+            }
           >
             <Sun className="h-4 w-4" aria-hidden="true" />
             Keep Screen Awake
-            <span className="text-xs font-semibold opacity-80">
-              {keepAwake ? 'On' : 'Off'}
-            </span>
+            {wakeStatus === 'unsupported' ? (
+              <span className="rounded-full bg-white/15 px-2 py-0.5 text-xs font-semibold">Unavailable</span>
+            ) : (
+              <span className="text-xs font-semibold opacity-80">
+                {keepAwake ? 'On' : 'Off'}
+              </span>
+            )}
           </button>
           <p role="status" className="mt-1.5 px-1 text-xs leading-snug text-white/80">
             {wakeStatus === 'unsupported'
