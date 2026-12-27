@@ -41,6 +41,7 @@ export function VoiceMemoryNotes({ recipeId, recipeTitle, variant = 'recipe' }: 
   const startedAtRef = useRef(0);
   const tickRef = useRef<number | null>(null);
   const stopTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const metaRef = useRef({ prompt, author });
   metaRef.current = { prompt, author };
 
@@ -72,7 +73,9 @@ export function VoiceMemoryNotes({ recipeId, recipeTitle, variant = 'recipe' }: 
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       try {
         if (recorderRef.current && recorderRef.current.state !== 'inactive') recorderRef.current.stop();
       } catch {
@@ -93,8 +96,14 @@ export function VoiceMemoryNotes({ recipeId, recipeTitle, variant = 'recipe' }: 
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (err) {
+      if (!mountedRef.current) return;
       setRecState('idle');
       setMessage({ kind: 'error', text: describeRecordingError(err) });
+      return;
+    }
+    if (!mountedRef.current) {
+      // Permission was granted after this screen closed: release the microphone right away.
+      stream.getTracks().forEach((t) => t.stop());
       return;
     }
     streamRef.current = stream;
@@ -124,6 +133,7 @@ export function VoiceMemoryNotes({ recipeId, recipeTitle, variant = 'recipe' }: 
           blob,
           durationMs: Math.min(durationMs, VOICE_MAX_SECONDS * 1000 + 1000),
         }).then((res) => {
+          if (!mountedRef.current) return;
           setRecState('idle');
           setElapsed(0);
           if (res.ok) {
@@ -136,6 +146,11 @@ export function VoiceMemoryNotes({ recipeId, recipeTitle, variant = 'recipe' }: 
           } else {
             setMessage({ kind: 'error', text: res.reason });
           }
+        }).catch(() => {
+          if (!mountedRef.current) return;
+          setRecState('idle');
+          setElapsed(0);
+          setMessage({ kind: 'error', text: 'Could not save the voice note on this device. Try again, or type the memory instead.' });
         });
       };
       startedAtRef.current = Date.now();

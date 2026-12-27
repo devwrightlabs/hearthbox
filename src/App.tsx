@@ -162,6 +162,7 @@ export function App() {
               <CookbookPage
                 state={archive}
                 onOpenCheckout={(sku) => handleOpenCheckout(sku, false)}
+                onRestoreState={(next) => setArchive(next)}
                 onToast={showToast}
               />
             }

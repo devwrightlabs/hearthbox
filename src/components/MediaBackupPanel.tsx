@@ -1,0 +1,191 @@
+import { useRef, useState } from 'react';
+import { Archive, Upload } from 'lucide-react';
+import type { HearthBoxState } from '../data/seedArchive';
+import {
+  ZIP_BACKUP_MAX_FILE_BYTES,
+  createMediaZipBackup,
+  describeRestoreSummary,
+  restoreMediaZipBackup,
+} from '../utils/mediaBackup';
+import { notifyVoiceNotesChanged } from '../utils/voiceNotes';
+
+interface MediaBackupPanelProps {
+  state: HearthBoxState;
+  onRestoreState: (next: HearthBoxState) => void;
+  onToast: (kind: 'success' | 'error', text: string) => void;
+}
+
+type Status = { kind: 'idle' | 'working' | 'success' | 'error'; text: string };
+
+function formatMb(bytes: number): string {
+  if (bytes < 1024 * 1024) return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackupPanelProps) {
+  const [status, setStatus] = useState<Status>({ kind: 'idle', text: '' });
+  const [pending, setPending] = useState<{ name: string; bytes: Uint8Array } | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const busy = status.kind === 'working';
+
+  async function handleZipBackup() {
+    setStatus({ kind: 'working', text: 'Packing recipes, photos, and voice notes…' });
+    const result = await createMediaZipBackup(state);
+    if (!result.ok) {
+      setStatus({ kind: 'error', text: result.reason });
+      onToast('error', result.reason);
+      return;
+    }
+    const url = URL.createObjectURL(result.blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'hearthbox-backup-' + new Date().toISOString().slice(0, 10) + '.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    const text =
+      'ZIP backup downloaded (' + formatMb(result.bytes) + '): ' + result.photoCount +
+      (result.photoCount === 1 ? ' photo, ' : ' photos, ') + result.voiceCount +
+      (result.voiceCount === 1 ? ' voice note.' : ' voice notes.');
+    setStatus({ kind: 'success', text });
+    onToast('success', 'ZIP backup with photos and voice notes downloaded');
+  }
+
+  async function handleFile(file: File | undefined) {
+    if (!file) return;
+    setPending(null);
+    if (file.size > ZIP_BACKUP_MAX_FILE_BYTES) {
+      setStatus({ kind: 'error', text: 'That backup is over 150 MB, too large to restore on this phone.' });
+      return;
+    }
+    setStatus({ kind: 'working', text: 'Checking the backup…' });
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const { parseMediaZipBackup } = await import('../utils/mediaBackup');
+      const parsed = parseMediaZipBackup(bytes);
+      if (!parsed.ok) {
+        setStatus({ kind: 'error', text: parsed.reason });
+        return;
+      }
+      setPending({ name: file.name, bytes });
+      setStatus({
+        kind: 'idle',
+        text:
+          'Ready to restore ' + parsed.backup.photos.length + (parsed.backup.photos.length === 1 ? ' photo and ' : ' photos and ') +
+          parsed.backup.voiceNotes.length + (parsed.backup.voiceNotes.length === 1 ? ' voice note' : ' voice notes') +
+          ' from ' + file.name + '. Nothing already on this phone will be deleted or replaced.',
+      });
+    } catch {
+      setStatus({ kind: 'error', text: 'Could not read that file. Choose the HearthBox ZIP backup again.' });
+    } finally {
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  }
+
+  async function confirmRestore() {
+    if (!pending) return;
+    setStatus({ kind: 'working', text: 'Restoring…' });
+    const result = await restoreMediaZipBackup(pending.bytes, state);
+    setPending(null);
+    if (!result.ok) {
+      setStatus({ kind: 'error', text: result.reason });
+      onToast('error', result.reason);
+      return;
+    }
+    onRestoreState(result.state);
+    for (const recipe of result.state.recipes) notifyVoiceNotesChanged(recipe.id);
+    if (typeof window !== 'undefined') {
+      for (const recipe of result.state.recipes) {
+        window.dispatchEvent(new CustomEvent('hearthbox:recipe-photo-changed', { detail: { recipeId: recipe.id } }));
+      }
+    }
+    const text = describeRestoreSummary(result.summary);
+    setStatus({ kind: 'success', text });
+    onToast('success', text);
+  }
+
+  return (
+    <section
+      className="no-print rounded-2xl border border-[#E8DDD0] bg-[#FFFDF9] p-4"
+      aria-labelledby="media-backup-title"
+      data-testid="media-backup-panel"
+    >
+      <h2 id="media-backup-title" className="text-sm font-extrabold text-[#2C221E]">
+        Switching phones? Take photos and voice notes with you
+      </h2>
+      <p className="mt-1 text-xs leading-relaxed text-[#6E5D55]">
+        Handwritten photos and elder voice notes live only on this phone. Download one ZIP backup that includes them,
+        then restore it on the new phone. Restoring only adds what is missing.
+      </p>
+      <div className="mt-3 flex flex-col gap-2">
+        <button
+          type="button"
+          onClick={() => void handleZipBackup()}
+          disabled={busy}
+          className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl bg-[#3D6B52] px-3 text-xs font-bold text-white disabled:opacity-60"
+          data-testid="zip-backup-button"
+        >
+          <Archive className="h-4 w-4" aria-hidden="true" />
+          {busy && status.text.startsWith('Packing') ? 'Preparing ZIP…' : 'Download ZIP backup (photos + voice)'}
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".zip,application/zip,application/x-zip-compressed"
+          hidden
+          tabIndex={-1}
+          aria-hidden="true"
+          disabled={busy}
+          onChange={(e) => void handleFile(e.target.files?.[0])}
+          data-testid="zip-restore-input"
+        />
+        <button
+          type="button"
+          onClick={() => fileRef.current?.click()}
+          disabled={busy}
+          className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-[#E8DDD0] bg-white px-3 text-xs font-bold text-[#2C221E] disabled:opacity-60"
+          data-testid="zip-restore-button"
+        >
+          <Upload className="h-4 w-4 text-[#B8502A]" aria-hidden="true" />
+          Choose ZIP backup to restore
+        </button>
+      </div>
+      {pending && (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => void confirmRestore()}
+            disabled={busy}
+            className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl bg-[#B8502A] px-3 text-xs font-bold text-white disabled:opacity-60"
+            data-testid="zip-restore-confirm"
+          >
+            Restore this backup
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPending(null);
+              setStatus({ kind: 'idle', text: 'Restore cancelled. Nothing was changed.' });
+            }}
+            className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-[#E8DDD0] bg-white px-3 text-xs font-bold text-[#2C221E]"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+      <p
+        className="mt-2 min-h-[16px] text-xs font-semibold"
+        role={status.kind === 'error' ? 'alert' : 'status'}
+        aria-live="polite"
+        data-testid="media-backup-status"
+      >
+        {status.text && (
+          <span className={status.kind === 'error' ? 'text-[#8A3A22]' : status.kind === 'success' ? 'text-[#3D6B52]' : 'text-[#6E5D55]'}>
+            {status.text}
+          </span>
+        )}
+      </p>
+    </section>
+  );
+}

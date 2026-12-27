@@ -1,6 +1,7 @@
 import { Award, Download, Printer, Sparkles } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import type { HearthBoxState } from '../data/seedArchive';
+import { MediaBackupPanel } from '../components/MediaBackupPanel';
 import { RecipePhotoCard } from '../components/RecipePhotoCard';
 import { VoiceMemoryNotes } from '../components/VoiceMemoryNotes';
 import { DEVICE_LOCAL_MEDIA_NOTICE } from '../utils/voiceNotes';
@@ -10,10 +11,11 @@ import { formatPiOnly, PEGPAY_PRODUCTS } from '../utils/pegpay';
 interface CookbookPageProps {
   state: HearthBoxState;
   onOpenCheckout: (sku: 'heirloom_cookbook_pack') => void;
+  onRestoreState: (next: HearthBoxState) => void;
   onToast: (kind: 'success' | 'error', text: string) => void;
 }
 
-export function CookbookPage({ state, onOpenCheckout, onToast }: CookbookPageProps) {
+export function CookbookPage({ state, onOpenCheckout, onRestoreState, onToast }: CookbookPageProps) {
   const activeBox = state.boxes.find((b) => b.id === state.activeBoxId) ?? state.boxes[0];
   const boxRecipes = state.recipes.filter((r) => r.boxId === activeBox.id);
   const cookbookUnlocked = hasCookbookPack(state);
@@ -79,6 +81,8 @@ export function CookbookPage({ state, onOpenCheckout, onToast }: CookbookPagePro
         <span className="font-bold text-[#2C221E]">Backup / Restore: </span>
         {DEVICE_LOCAL_MEDIA_NOTICE} Keep this phone, or download each photo and voice note, before switching devices.
       </p>
+
+      <MediaBackupPanel state={state} onRestoreState={onRestoreState} onToast={onToast} />
 
       {/* Editorial Cover Page */}
       <section className="print-break-after rounded-[28px] border-2 border-[#D8C7B4] bg-[#FFFDF9] p-6 text-center shadow-sm">
