@@ -11,11 +11,14 @@ import type { HearthBoxState } from '../data/seedArchive';
 import { getPhotoStore, type PhotoStore, type RecipePhotoRecord } from './recipePhotoCards';
 import { getVoiceStore, voiceFileExtension, type VoiceNoteRecord, type VoiceNoteStore } from './voiceNotes';
 import { buildZip, readZip } from './zip';
+import { saveArchiveState } from './archiveStore';
 
 export const ZIP_BACKUP_MAX_FILE_BYTES = 150 * 1024 * 1024;
 export const ZIP_BACKUP_MAX_ENTRIES = 2000;
 export const ZIP_BACKUP_MAX_ENTRY_BYTES = 25 * 1024 * 1024;
 export const ZIP_BACKUP_MAX_TOTAL_BYTES = 150 * 1024 * 1024;
+/** Phones have less memory, so restoring is capped lower there. */
+export const ZIP_BACKUP_PHONE_MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const ZIP_BACKUP_FORMAT = 'hearthbox-media-backup';
 
 const MANIFEST = 'manifest.json';
@@ -60,6 +63,50 @@ export type ZipBackupResult =
   | { ok: true; blob: Blob; photoCount: number; voiceCount: number; bytes: number }
   | { ok: false; reason: string };
 
+export interface DeviceHints {
+  userAgent?: string;
+  coarsePointer?: boolean;
+  width?: number;
+}
+
+export function isPhoneLikeDevice(hints: DeviceHints): boolean {
+  const ua = hints.userAgent || '';
+  if (/Android|iPhone|iPod|Mobile/i.test(ua)) return true;
+  if (/iPad/i.test(ua)) return true;
+  // iPadOS reports itself as a Mac but has a touch screen.
+  if (/Macintosh/i.test(ua) && hints.coarsePointer) return true;
+  return Boolean(hints.coarsePointer && hints.width && hints.width <= 820);
+}
+
+function currentDeviceHints(): DeviceHints {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') return {};
+  let coarse = false;
+  try {
+    coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  } catch {
+    coarse = false;
+  }
+  return { userAgent: navigator.userAgent, coarsePointer: coarse, width: window.innerWidth };
+}
+
+/** Restore size limit for this device: 50 MB on phones and tablets, 150 MB elsewhere. */
+export function zipRestoreLimitBytes(hints: DeviceHints = currentDeviceHints()): number {
+  return isPhoneLikeDevice(hints) ? ZIP_BACKUP_PHONE_MAX_FILE_BYTES : ZIP_BACKUP_MAX_FILE_BYTES;
+}
+
+function mb(bytes: number): string {
+  return Math.round(bytes / (1024 * 1024)) + ' MB';
+}
+
+/**
+ * Copy of the archive for a backup file. Gift voucher codes are left out: restore never
+ * imports them, so dropping them loses nothing and keeps redeemable codes out of a file
+ * that may be shared. Guest-link tokens stay, because restore brings guest links back.
+ */
+export function archiveForBackup(state: HearthBoxState): HearthBoxState {
+  return { ...state, giftVouchers: [] };
+}
+
 /** Build a ZIP with archive.json, manifest.json, photos/, and voice/. */
 export async function createMediaZipBackup(state: HearthBoxState, stores: BackupStores = defaultStores()): Promise<ZipBackupResult> {
   const entries: { name: string; data: Uint8Array }[] = [];
@@ -74,7 +121,7 @@ export async function createMediaZipBackup(state: HearthBoxState, stores: Backup
   let total = 0;
   const encoder = new TextEncoder();
   try {
-    const archive = encoder.encode(JSON.stringify({ exportedAt: manifest.exportedAt, app: 'HearthBox', version: 1, archive: state }, null, 2));
+    const archive = encoder.encode(JSON.stringify({ exportedAt: manifest.exportedAt, app: 'HearthBox', version: 1, archive: archiveForBackup(state) }, null, 2));
     entries.push({ name: ARCHIVE, data: archive });
     total += archive.length;
 
@@ -182,14 +229,14 @@ function looksLikeImage(bytes: Uint8Array, mime: string): boolean {
 }
 
 /** Parse and fully validate a ZIP backup without writing anything. */
-export function parseMediaZipBackup(bytes: Uint8Array): ParseBackupResult {
-  if (bytes.length > ZIP_BACKUP_MAX_FILE_BYTES) {
-    return { ok: false, reason: 'That backup is over 150 MB, too large to restore on this phone.' };
+export function parseMediaZipBackup(bytes: Uint8Array, maxBytes: number = zipRestoreLimitBytes()): ParseBackupResult {
+  if (bytes.length > maxBytes) {
+    return { ok: false, reason: 'That backup is over ' + mb(maxBytes) + ', too large to restore on this device.' };
   }
   const zip = readZip(bytes, {
     maxEntries: ZIP_BACKUP_MAX_ENTRIES,
     maxEntryBytes: ZIP_BACKUP_MAX_ENTRY_BYTES,
-    maxTotalBytes: ZIP_BACKUP_MAX_TOTAL_BYTES,
+    maxTotalBytes: Math.min(ZIP_BACKUP_MAX_TOTAL_BYTES, maxBytes),
   });
   if (!zip.ok) return zip;
   const byName = new Map(zip.entries.map((e) => [e.name, e.data]));
@@ -327,9 +374,11 @@ export function mergeArchiveFromBackup(current: HearthBoxState, backup: HearthBo
 export async function restoreMediaZipBackup(
   bytes: Uint8Array,
   current: HearthBoxState,
-  stores: BackupStores = defaultStores()
+  stores: BackupStores = defaultStores(),
+  saveArchive: (next: HearthBoxState) => boolean = saveArchiveState,
+  maxBytes: number = zipRestoreLimitBytes()
 ): Promise<RestoreResult> {
-  const parsed = parseMediaZipBackup(bytes);
+  const parsed = parseMediaZipBackup(bytes, maxBytes);
   if (!parsed.ok) return parsed;
   const { backup } = parsed;
   const merged = mergeArchiveFromBackup(current, backup.archive);
@@ -388,6 +437,19 @@ export async function restoreMediaZipBackup(
     for (const id of writtenPhotos) await stores.photos.delete(id).catch(() => undefined);
     for (const id of writtenVoice) await stores.voice.remove(id).catch(() => undefined);
     return { ok: false, reason: 'Could not save the restored photos or voice notes. Nothing was changed. Free up storage and try again.' };
+  }
+  // Persist the merged recipes here so a storage failure is reported and the media
+  // this restore added can be rolled back, instead of leaving media without its recipes.
+  let saved = false;
+  try {
+    saved = saveArchive(merged.state) !== false;
+  } catch {
+    saved = false;
+  }
+  if (!saved) {
+    for (const id of writtenPhotos) await stores.photos.delete(id).catch(() => undefined);
+    for (const id of writtenVoice) await stores.voice.remove(id).catch(() => undefined);
+    return { ok: false, reason: 'Could not save the restored recipes on this device. Nothing was changed. Free up storage and try again.' };
   }
   summary.photosAdded = writtenPhotos.length;
   summary.voiceAdded = writtenVoice.length;

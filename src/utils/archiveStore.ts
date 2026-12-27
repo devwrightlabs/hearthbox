@@ -36,12 +36,15 @@ export function loadArchiveState(): HearthBoxState {
   }
 }
 
-export function saveArchiveState(state: HearthBoxState): void {
-  if (typeof window === 'undefined') return;
+/** Save the archive. Returns false when storage refused the write (quota, private mode). */
+export function saveArchiveState(state: HearthBoxState): boolean {
+  if (typeof window === 'undefined') return true;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    return true;
   } catch {
-    // Storage quota exceeded — ignore gracefully; JSON export escape hatch remains available.
+    // Storage quota exceeded — JSON export escape hatch remains available.
+    return false;
   }
 }
 

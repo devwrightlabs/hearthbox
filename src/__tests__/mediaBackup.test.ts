@@ -149,3 +149,79 @@ describe('ZIP media backup', () => {
     assert.equal((await voice.listAll()).length, 0);
   });
 });
+
+describe('ZIP backup follow-ups', () => {
+  it('reports a failed archive save and rolls back the media that restore added', async () => {
+    const src = { photos: createMemoryPhotoStore([photo('rec-a')]), voice: createMemoryVoiceStore([note('vn1', 'rec-a')]) };
+    const backup = await createMediaZipBackup(state(), src);
+    if (!backup.ok) throw new Error('backup failed');
+    const bytes = new Uint8Array(await backup.blob.arrayBuffer());
+    const dst = { photos: createMemoryPhotoStore(), voice: createMemoryVoiceStore() };
+    const res = await restoreMediaZipBackup(bytes, state(), dst, () => false);
+    assert.equal(res.ok, false);
+    if (res.ok) return;
+    assert.match(res.reason, /Could not save the restored recipes/);
+    assert.equal((await dst.photos.listIds()).length, 0);
+    assert.equal((await dst.voice.listAll()).length, 0);
+
+    const throwing = await restoreMediaZipBackup(bytes, state(), dst, () => { throw new Error('quota'); });
+    assert.equal(throwing.ok, false);
+    assert.equal((await dst.photos.listIds()).length, 0);
+
+    let savedState: HearthBoxState | null = null;
+    const ok = await restoreMediaZipBackup(bytes, state(), dst, (next) => { savedState = next; return true; });
+    assert.equal(ok.ok, true);
+    assert.ok(savedState);
+    assert.equal((await dst.photos.listIds()).length, 1);
+  });
+
+  it('saveArchiveState reports storage failures', async () => {
+    const { saveArchiveState } = await import('../utils/archiveStore.ts');
+    const g = globalThis as { window?: unknown };
+    const had = 'window' in g;
+    const prev = g.window;
+    try {
+      g.window = { localStorage: { setItem: () => { throw new Error('QuotaExceededError'); } } };
+      assert.equal(saveArchiveState(state()), false);
+      let stored = '';
+      g.window = { localStorage: { setItem: (_k: string, v: string) => { stored = v; } } };
+      assert.equal(saveArchiveState(state()), true);
+      assert.ok(stored.includes('recipes'));
+    } finally {
+      if (had) g.window = prev; else delete g.window;
+    }
+  });
+
+  it('leaves gift voucher codes out of the ZIP but keeps guest links', async () => {
+    const s = state();
+    s.giftVouchers = [{ code: 'GIFT-SECRET-123', sku: 'family_archive_pass', recipientName: 'Aunt', piPaid: '1', createdAt: 'Today' }];
+    s.guestLinks = [{ id: 'g1', boxId: s.boxes[0].id, token: 'guest-token-abc', scope: 'view', label: 'Family', createdAt: 'Today', active: true }];
+    const backup = await createMediaZipBackup(s, { photos: createMemoryPhotoStore(), voice: createMemoryVoiceStore() });
+    if (!backup.ok) throw new Error('backup failed');
+    const bytes = new Uint8Array(await backup.blob.arrayBuffer());
+    const zip = readZip(bytes, { maxEntries: 10, maxEntryBytes: 1e7, maxTotalBytes: 1e7 });
+    assert.equal(zip.ok, true);
+    if (!zip.ok) return;
+    const archiveText = new TextDecoder().decode(zip.entries.find((e) => e.name === 'archive.json')!.data);
+    assert.equal(archiveText.includes('GIFT-SECRET-123'), false);
+    assert.equal(archiveText.includes('guest-token-abc'), true);
+    assert.equal(s.giftVouchers.length, 1, 'local vouchers are untouched');
+  });
+
+  it('uses a lower restore limit on phones', async () => {
+    const { zipRestoreLimitBytes, ZIP_BACKUP_PHONE_MAX_FILE_BYTES, ZIP_BACKUP_MAX_FILE_BYTES } = await import('../utils/mediaBackup.ts');
+    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile' }), ZIP_BACKUP_PHONE_MAX_FILE_BYTES);
+    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile' }), ZIP_BACKUP_PHONE_MAX_FILE_BYTES);
+    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)', coarsePointer: true }), ZIP_BACKUP_PHONE_MAX_FILE_BYTES);
+    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', coarsePointer: false, width: 1440 }), ZIP_BACKUP_MAX_FILE_BYTES);
+    assert.ok(ZIP_BACKUP_PHONE_MAX_FILE_BYTES < ZIP_BACKUP_MAX_FILE_BYTES);
+
+    const backup = await createMediaZipBackup(state(), { photos: createMemoryPhotoStore(), voice: createMemoryVoiceStore() });
+    if (!backup.ok) throw new Error('backup failed');
+    const bytes = new Uint8Array(await backup.blob.arrayBuffer());
+    const tooBigForPhone = parseMediaZipBackup(bytes, bytes.length - 1);
+    assert.equal(tooBigForPhone.ok, false);
+    if (!tooBigForPhone.ok) assert.match(tooBigForPhone.reason, /too large to restore/);
+    assert.equal(parseMediaZipBackup(bytes, bytes.length).ok, true);
+  });
+});
