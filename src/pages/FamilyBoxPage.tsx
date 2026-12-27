@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { CookModeModal } from '../components/CookModeModal';
+import { RecipePhotoCard } from '../components/RecipePhotoCard';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../components/StateViews';
 import {
   ELDER_MEMORY_PROMPTS,
@@ -558,6 +559,13 @@ export function FamilyBoxPage({
                 </div>
               )}
             </div>
+
+            {/* Handwritten recipe photo card (IndexedDB, keyed by recipe ID) */}
+            <RecipePhotoCard
+              recipeId={selectedRecipe.id}
+              recipeTitle={selectedRecipe.title}
+              onToast={onToast}
+            />
 
             {/* Ingredient Scaler */}
             <div className="mt-4 rounded-2xl border border-[#E8DDD0] bg-white p-4">

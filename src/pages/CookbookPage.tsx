@@ -1,6 +1,7 @@
 import { Award, Download, Printer, Sparkles } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import type { HearthBoxState } from '../data/seedArchive';
+import { RecipePhotoCard } from '../components/RecipePhotoCard';
 import { hasCookbookPack, serializeArchiveBackup } from '../utils/archiveStore';
 import { formatPiOnly, PEGPAY_PRODUCTS } from '../utils/pegpay';
 
@@ -134,6 +135,8 @@ export function CookbookPage({ state, onOpenCheckout, onToast }: CookbookPagePro
                   </div>
                 )}
               </div>
+
+              <RecipePhotoCard recipeId={recipe.id} recipeTitle={recipe.title} variant="cookbook" />
 
               {recipe.storySnippet && (
                 <p className="font-editorial mt-3 rounded-2xl bg-[#FBF7F0] p-3 text-xs italic leading-relaxed text-[#5D4C44]">
