@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckSquare,
   ChevronLeft,
@@ -7,11 +7,22 @@ import {
   Play,
   RotateCcw,
   Square,
+  Sun,
   Timer,
   X,
 } from 'lucide-react';
 import type { HeirloomRecipe } from '../data/seedArchive';
 import { formatTimer, scaleIngredientLine } from '../utils/recipeTools';
+import {
+  isScreenWakeLockSupported,
+  releaseScreenWakeLock,
+  requestScreenWakeLock,
+  WAKE_LOCK_ACTIVE_MESSAGE,
+  WAKE_LOCK_ERROR_MESSAGE,
+  WAKE_LOCK_OFF_MESSAGE,
+  WAKE_LOCK_UNSUPPORTED_MESSAGE,
+  type WakeLockSentinelLike,
+} from '../utils/screenWakeLock';
 
 interface CookModeModalProps {
   recipe: HeirloomRecipe | null;
@@ -33,6 +44,11 @@ export function CookModeModal({
   const [tab, setTab] = useState<'steps' | 'ingredients'>('steps');
   const [timerSec, setTimerSec] = useState(0);
   const [running, setRunning] = useState(false);
+  const [keepAwake, setKeepAwake] = useState(true);
+  const [wakeStatus, setWakeStatus] = useState<
+    'pending' | 'active' | 'off' | 'unsupported' | 'error'
+  >('pending');
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
 
   useEffect(() => {
     if (!recipe) return;
@@ -41,7 +57,64 @@ export function CookModeModal({
     setTab('steps');
     setTimerSec(recipe.cookMinutes * 60);
     setRunning(false);
+    setKeepAwake(true);
   }, [recipe]);
+
+  useEffect(() => {
+    if (!recipe) return;
+    let cancelled = false;
+
+    const dropLock = async () => {
+      const current = wakeLockRef.current;
+      wakeLockRef.current = null;
+      await releaseScreenWakeLock(current);
+    };
+
+    const acquire = async () => {
+      if (!keepAwake) {
+        await dropLock();
+        if (!cancelled) setWakeStatus('off');
+        return;
+      }
+      if (!isScreenWakeLockSupported()) {
+        if (!cancelled) setWakeStatus('unsupported');
+        return;
+      }
+      if (document.visibilityState !== 'visible') return;
+      try {
+        await dropLock();
+        const sentinel = await requestScreenWakeLock();
+        if (cancelled || !keepAwake) {
+          await releaseScreenWakeLock(sentinel);
+          return;
+        }
+        if (!sentinel) {
+          setWakeStatus('unsupported');
+          return;
+        }
+        wakeLockRef.current = sentinel;
+        sentinel.addEventListener?.('release', () => {
+          if (wakeLockRef.current === sentinel) wakeLockRef.current = null;
+        });
+        if (!cancelled) setWakeStatus('active');
+      } catch {
+        if (!cancelled) setWakeStatus('error');
+      }
+    };
+
+    void acquire();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void acquire();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      void dropLock();
+    };
+  }, [recipe, keepAwake]);
 
   useEffect(() => {
     if (!running || timerSec <= 0) {
@@ -140,6 +213,36 @@ export function CookModeModal({
               </button>
             ))}
           </div>
+        </div>
+
+
+        <div className="mt-3">
+          <button
+            type="button"
+            onClick={() => setKeepAwake((on) => !on)}
+            aria-pressed={keepAwake}
+            aria-label="Keep Screen Awake"
+            className={keepAwake
+                ? 'inline-flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-full bg-[#F3C969] px-4 text-sm font-bold text-[#2C221E]'
+                : 'inline-flex min-h-[44px] min-w-[44px] w-full items-center justify-center gap-2 rounded-full bg-white/10 px-4 text-sm font-bold text-white'}
+          >
+            <Sun className="h-4 w-4" aria-hidden="true" />
+            Keep Screen Awake
+            <span className="text-xs font-semibold opacity-80">
+              {keepAwake ? 'On' : 'Off'}
+            </span>
+          </button>
+          <p role="status" className="mt-1.5 px-1 text-xs leading-snug text-white/80">
+            {wakeStatus === 'unsupported'
+              ? WAKE_LOCK_UNSUPPORTED_MESSAGE
+              : wakeStatus === 'error'
+                ? WAKE_LOCK_ERROR_MESSAGE
+                : wakeStatus === 'off' || !keepAwake
+                  ? WAKE_LOCK_OFF_MESSAGE
+                  : wakeStatus === 'active'
+                    ? WAKE_LOCK_ACTIVE_MESSAGE
+                    : 'Keeping the screen awake while you cook.'}
+          </p>
         </div>
 
         {/* Mode toggle: Steps vs Ingredients */}
