@@ -364,8 +364,9 @@ describe('Reading a chosen backup in slices', () => {
   it('makes the backup panel read the chosen file in slices', async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(new URL('../components/MediaBackupPanel.tsx', import.meta.url), 'utf8');
-    assert.match(src, /readFileInSlices\(file\)/);
+    assert.match(src, /scanMediaZipBackupFromSource\(blobByteSource\(file\), limit, controller\.signal\)/);
     assert.doesNotMatch(src, /file\.arrayBuffer\(\)/);
-    assert.match(src, /scanMediaZipBackup\(bytes, limit\)/);
+    assert.doesNotMatch(src, /readFileInSlices\(file\)/);
+    assert.match(src, /zip-check-cancel/);
   });
 });
