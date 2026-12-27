@@ -30,6 +30,13 @@ import {
   unlockSkuInState,
 } from '../utils/archiveStore.ts';
 import { SEED_ARCHIVE_STATE } from '../data/seedArchive.ts';
+import {
+  getScreenWakeLock,
+  isScreenWakeLockSupported,
+  releaseScreenWakeLock,
+  requestScreenWakeLock,
+  WAKE_LOCK_UNSUPPORTED_MESSAGE,
+} from '../utils/screenWakeLock.ts';
 
 describe('Recipe Scaling & Cook Mode Tools', () => {
   it('scales mixed fractions, slash fractions, unicode fractions, and ranges cleanly', () => {
@@ -208,5 +215,41 @@ describe('Archive State, Seals, Variations, Memories & Backup', () => {
     const backup = JSON.parse(serializeArchiveBackup(sRevoked));
     assert.equal(backup.app, 'HearthBox');
     assert.equal(backup.archive.recipes.length, SEED_ARCHIVE_STATE.recipes.length);
+  });
+});
+
+describe('Hands-Free Cook Mode screen wake lock', () => {
+  it('detects support and requests a screen wake lock', async () => {
+    let requested: string | null = null;
+    const sentinel = {
+      released: false,
+      release: async () => {
+        sentinel.released = true;
+      },
+    };
+    const nav = {
+      wakeLock: {
+        request: async (type: 'screen') => {
+          requested = type;
+          return sentinel;
+        },
+      },
+    } as unknown as Navigator;
+
+    assert.equal(isScreenWakeLockSupported(nav), true);
+    const lock = await requestScreenWakeLock(nav);
+    assert.equal(requested, 'screen');
+    assert.equal(lock, sentinel);
+    await releaseScreenWakeLock(lock);
+    assert.equal(sentinel.released, true);
+  });
+
+  it('reports unsupported browsers and explains the fallback', async () => {
+    const nav = {} as Navigator;
+    assert.equal(getScreenWakeLock(nav), null);
+    assert.equal(isScreenWakeLockSupported(nav), false);
+    assert.equal(await requestScreenWakeLock(nav), null);
+    assert.match(WAKE_LOCK_UNSUPPORTED_MESSAGE, /screen timeout/i);
+    assert.equal(WAKE_LOCK_UNSUPPORTED_MESSAGE.includes('\u03c0'), false);
   });
 });
