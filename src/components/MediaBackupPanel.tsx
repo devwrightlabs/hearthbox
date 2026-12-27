@@ -3,6 +3,7 @@ import { Archive, Upload } from 'lucide-react';
 import type { HearthBoxState } from '../data/seedArchive';
 import {
   zipRestoreLimitBytes,
+  readFileInSlices,
   createMediaZipBackup,
   describeRestoreSummary,
   restoreMediaZipBackup,
@@ -62,7 +63,8 @@ export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackup
     }
     setStatus({ kind: 'working', text: 'Checking the backup…' });
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
+      // Read in slices so low-memory phones don't hold a second full copy of the file.
+      const bytes = await readFileInSlices(file);
       const { scanMediaZipBackup } = await import('../utils/mediaBackup');
       const parsed = scanMediaZipBackup(bytes, limit);
       if (!parsed.ok) {

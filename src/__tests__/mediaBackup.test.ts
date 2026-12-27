@@ -294,3 +294,78 @@ describe('Phone restore of backups over 50 MB', () => {
     assert.match(src, /Could not save your changes on this device/);
   });
 });
+
+
+describe('Reading a chosen backup in slices', () => {
+  it('returns the same bytes as a whole-file read and never reads more than one slice at a time', async () => {
+    const { readFileInSlices } = await import('../utils/mediaBackup.ts');
+    const data = new Uint8Array(10_003).map((_, i) => (i * 31) & 0xff);
+    const ranges: number[] = [];
+    const file = new Blob([data]);
+    const tracked = {
+      size: file.size,
+      slice(start: number, end: number) {
+        ranges.push(end - start);
+        return file.slice(start, end);
+      },
+    } as unknown as Blob;
+    const read = await readFileInSlices(tracked, 1024);
+    assert.deepEqual([...read], [...new Uint8Array(await file.arrayBuffer())]);
+    assert.equal(read.byteLength, data.byteLength);
+    assert.ok(ranges.length > 1, 'file was read in more than one slice');
+    assert.ok(Math.max(...ranges) <= 1024, 'no slice is larger than the slice size');
+  });
+
+  it('reads an empty file and a file smaller than one slice', async () => {
+    const { readFileInSlices } = await import('../utils/mediaBackup.ts');
+    assert.equal((await readFileInSlices(new Blob([]))).byteLength, 0);
+    const small = new Uint8Array([1, 2, 3]);
+    assert.deepEqual([...(await readFileInSlices(new Blob([small])))], [1, 2, 3]);
+  });
+
+  it('scans and restores a phone backup over 50 MB after reading it in slices, and still rejects a corrupt one before writing', async () => {
+    const { readFileInSlices, scanMediaZipBackup, zipRestoreLimitBytes } = await import('../utils/mediaBackup.ts');
+    const phoneLimit = zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile' });
+    assert.equal(phoneLimit, 150 * 1024 * 1024);
+    const chunk = 20 * 1024 * 1024;
+    const jpeg = new Uint8Array(chunk);
+    jpeg[0] = 0xff; jpeg[1] = 0xd8; jpeg[2] = 0xff; jpeg[3] = 0xe0;
+    const photos = ['rec-big-a', 'rec-big-b', 'rec-big-c'].map((recipeId) => ({
+      recipeId,
+      blob: new Blob([jpeg], { type: 'image/jpeg' }),
+      mimeType: 'image/jpeg',
+      width: 800,
+      height: 600,
+      byteSize: jpeg.length,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }));
+    const backup = await createMediaZipBackup(state(), { photos: createMemoryPhotoStore(photos), voice: createMemoryVoiceStore() });
+    assert.equal(backup.ok, true);
+    if (!backup.ok) return;
+    assert.ok(backup.bytes > 50 * 1024 * 1024, 'backup is over 50 MB');
+
+    const bytes = await readFileInSlices(backup.blob);
+    assert.equal(bytes.byteLength, backup.blob.size);
+    assert.equal(scanMediaZipBackup(bytes, phoneLimit).ok, true);
+
+    const dst = { photos: createMemoryPhotoStore(), voice: createMemoryVoiceStore() };
+    const restored = await restoreMediaZipBackup(bytes, state(), dst, () => true, phoneLimit);
+    assert.equal(restored.ok, true);
+    assert.ok(await dst.photos.get('rec-big-a'));
+
+    const corrupt = bytes.slice();
+    corrupt[Math.floor(corrupt.length / 2)] ^= 0xff;
+    const badDst = { photos: createMemoryPhotoStore(), voice: createMemoryVoiceStore() };
+    const bad = await restoreMediaZipBackup(corrupt, state(), badDst, () => true, phoneLimit);
+    assert.equal(bad.ok, false);
+    for (const id of ['rec-big-a', 'rec-big-b', 'rec-big-c']) assert.equal(await badDst.photos.get(id), null);
+  });
+
+  it('makes the backup panel read the chosen file in slices', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('../components/MediaBackupPanel.tsx', import.meta.url), 'utf8');
+    assert.match(src, /readFileInSlices\(file\)/);
+    assert.doesNotMatch(src, /file\.arrayBuffer\(\)/);
+    assert.match(src, /scanMediaZipBackup\(bytes, limit\)/);
+  });
+});
