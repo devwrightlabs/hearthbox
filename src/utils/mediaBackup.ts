@@ -10,7 +10,17 @@
 import type { HearthBoxState } from '../data/seedArchive';
 import { getPhotoStore, type PhotoStore, type RecipePhotoRecord } from './recipePhotoCards';
 import { getVoiceStore, voiceFileExtension, type VoiceNoteRecord, type VoiceNoteStore } from './voiceNotes';
-import { buildZip, indexZip, readIndexedZipEntry, type ZipEntryIndex } from './zip';
+import {
+  buildZip,
+  indexZip,
+  readIndexedZipEntry,
+  blobByteSource,
+  indexZipFromSource,
+  readSourceZipEntry,
+  ZipReadCancelled,
+  type ZipByteSource,
+  type ZipEntryIndex,
+} from './zip';
 import { saveArchiveState } from './archiveStore';
 
 export const ZIP_BACKUP_MAX_FILE_BYTES = 150 * 1024 * 1024;
@@ -406,6 +416,138 @@ export function scanMediaZipBackup(bytes: Uint8Array, maxBytes: number = zipRest
   return { ok: true, backup: { archive, photos, voiceNotes } };
 }
 
+/**
+ * Validate a ZIP backup one entry at a time, without copying every photo and voice note
+ * into memory. Nothing is written.
+ */
+/**
+ * Same validation as scanMediaZipBackup, reading the ZIP directory and one entry at a time
+ * straight from the picked file. The whole file is never loaded into memory.
+ * Throws ZipReadCancelled when the signal is aborted. Nothing is written.
+ */
+export async function scanMediaZipBackupFromSource(
+  source: ZipByteSource,
+  maxBytes: number = zipRestoreLimitBytes(),
+  signal?: AbortSignal
+): Promise<ScanBackupResult> {
+  if (source.size > maxBytes) {
+    return { ok: false, reason: 'That backup is over ' + mb(maxBytes) + ', too large to restore on this device.' };
+  }
+  const zip = await indexZipFromSource(source, {
+    maxEntries: ZIP_BACKUP_MAX_ENTRIES,
+    maxEntryBytes: ZIP_BACKUP_MAX_ENTRY_BYTES,
+    maxTotalBytes: Math.min(ZIP_BACKUP_MAX_TOTAL_BYTES, maxBytes),
+  }, signal);
+  if (!zip.ok) return zip;
+  const byName = new Map(zip.entries.map((e) => [e.name, e]));
+
+  const manifestEntry = byName.get(MANIFEST);
+  if (!manifestEntry) return { ok: false, reason: 'That ZIP is not a HearthBox backup with photos and voice notes.' };
+  const manifestRead = await readSourceZipEntry(source, manifestEntry, signal);
+  if (!manifestRead.ok) return manifestRead;
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(new TextDecoder().decode(manifestRead.data));
+  } catch {
+    return { ok: false, reason: 'The backup list inside that ZIP is damaged.' };
+  }
+  if (!isRecord(manifest) || manifest.format !== ZIP_BACKUP_FORMAT || manifest.app !== 'HearthBox') {
+    return { ok: false, reason: 'That ZIP is not a HearthBox backup with photos and voice notes.' };
+  }
+  if (manifest.version !== 1) return { ok: false, reason: 'That backup was made by a newer HearthBox. Update the app and try again.' };
+  const photoList = Array.isArray(manifest.photos) ? manifest.photos : null;
+  const voiceList = Array.isArray(manifest.voiceNotes) ? manifest.voiceNotes : null;
+  if (!photoList || !voiceList) return { ok: false, reason: 'The backup list inside that ZIP is damaged.' };
+
+  // Check every stored file's checksum, one entry at a time, before anything is restored.
+  for (const entry of zip.entries) {
+    const read = await readSourceZipEntry(source, entry, signal);
+    if (!read.ok) return read;
+  }
+
+  let archive: HearthBoxState | null = null;
+  const archiveEntry = byName.get(ARCHIVE);
+  if (archiveEntry) {
+    const archiveRead = await readSourceZipEntry(source, archiveEntry, signal);
+    if (!archiveRead.ok) return archiveRead;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(archiveRead.data)) as unknown;
+      const inner = isRecord(parsed) && 'archive' in parsed ? parsed.archive : parsed;
+      if (!validArchive(inner)) return { ok: false, reason: 'The recipe text inside that backup is damaged. Nothing was changed.' };
+      archive = inner;
+    } catch {
+      return { ok: false, reason: 'The recipe text inside that backup is damaged. Nothing was changed.' };
+    }
+  }
+
+  const photos: PhotoPlan[] = [];
+  const photoRecipes = new Set<string>();
+  for (const item of photoList) {
+    if (!isRecord(item) || typeof item.recipeId !== 'string' || !item.recipeId || typeof item.path !== 'string') {
+      return { ok: false, reason: 'A photo entry in that backup is damaged. Nothing was changed.' };
+    }
+    if (!item.path.startsWith('photos/')) return { ok: false, reason: 'A photo entry in that backup points outside the photos folder. Nothing was changed.' };
+    const entry = byName.get(item.path);
+    if (!entry) return { ok: false, reason: 'A photo listed in that backup is missing. Nothing was changed.' };
+    const read = await readSourceZipEntry(source, entry, signal);
+    if (!read.ok) return read;
+    const mimeType = typeof item.mimeType === 'string' ? item.mimeType.toLowerCase() : '';
+    if (!IMAGE_TYPES.includes(mimeType) || !looksLikeImage(read.data, mimeType)) {
+      return { ok: false, reason: 'A photo in that backup is not a supported image. Nothing was changed.' };
+    }
+    if (photoRecipes.has(item.recipeId)) continue;
+    photoRecipes.add(item.recipeId);
+    photos.push({
+      recipeId: item.recipeId,
+      path: item.path,
+      mimeType,
+      width: typeof item.width === 'number' && item.width > 0 ? Math.round(item.width) : 1,
+      height: typeof item.height === 'number' && item.height > 0 ? Math.round(item.height) : 1,
+      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
+    });
+  }
+
+  const voiceNotes: VoicePlan[] = [];
+  const voiceIds = new Set<string>();
+  for (const item of voiceList) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== 'string' ||
+      !item.id ||
+      typeof item.recipeId !== 'string' ||
+      !item.recipeId ||
+      typeof item.path !== 'string'
+    ) {
+      return { ok: false, reason: 'A voice note entry in that backup is damaged. Nothing was changed.' };
+    }
+    if (!item.path.startsWith('voice/')) return { ok: false, reason: 'A voice note entry in that backup points outside the voice folder. Nothing was changed.' };
+    const entry = byName.get(item.path);
+    if (!entry) return { ok: false, reason: 'A voice note listed in that backup is missing. Nothing was changed.' };
+    const read = await readSourceZipEntry(source, entry, signal);
+    if (!read.ok) return read;
+    if (read.data.length === 0) return { ok: false, reason: 'A voice note listed in that backup is missing. Nothing was changed.' };
+    if (read.data.length > 8 * 1024 * 1024) return { ok: false, reason: 'A voice note in that backup is too large. Nothing was changed.' };
+    const mimeType = typeof item.mimeType === 'string' ? item.mimeType.toLowerCase() : '';
+    if (!mimeType.startsWith('audio/')) return { ok: false, reason: 'A voice note in that backup is not audio. Nothing was changed.' };
+    if (voiceIds.has(item.id)) continue;
+    voiceIds.add(item.id);
+    const durationMs = typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) ? Math.max(0, Math.round(item.durationMs)) : 0;
+    voiceNotes.push({
+      id: item.id,
+      recipeId: item.recipeId,
+      path: item.path,
+      prompt: typeof item.prompt === 'string' ? item.prompt.slice(0, 200) : 'A memory from the family kitchen',
+      author: typeof item.author === 'string' && item.author.trim() ? item.author.trim().slice(0, 80) : 'Family storyteller',
+      mimeType,
+      durationMs,
+      createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+    });
+  }
+
+  return { ok: true, backup: { archive, photos, voiceNotes } };
+}
+
+
 function entryBytes(bytes: Uint8Array, byName: Map<string, ZipEntryIndex>, path: string): Uint8Array | null {
   const entry = byName.get(path);
   if (!entry) return null;
@@ -635,6 +777,126 @@ export async function restoreMediaZipBackup(
   return { ok: true, state: merged.state, summary };
 }
 
+/**
+ * Restore straight from the picked file. The backup is checked again first, reading the ZIP
+ * directory and one entry at a time, so the whole file is never held in memory.
+ * If the file changed since it was checked, the new check rejects it before anything is written.
+ */
+export async function restoreMediaZipBackupFromSource(
+  source: ZipByteSource,
+  current: HearthBoxState,
+  stores: BackupStores = defaultStores(),
+  saveArchive: (next: HearthBoxState) => boolean = saveArchiveState,
+  maxBytes: number = zipRestoreLimitBytes()
+): Promise<RestoreResult> {
+  const scanned = await scanMediaZipBackupFromSource(source, maxBytes);
+  if (!scanned.ok) return scanned;
+  const { backup } = scanned;
+  const indexed = await indexZipFromSource(source, {
+    maxEntries: ZIP_BACKUP_MAX_ENTRIES,
+    maxEntryBytes: ZIP_BACKUP_MAX_ENTRY_BYTES,
+    maxTotalBytes: Math.min(ZIP_BACKUP_MAX_TOTAL_BYTES, maxBytes),
+  });
+  if (!indexed.ok) return indexed;
+  const byName = new Map(indexed.entries.map((e) => [e.name, e]));
+  const merged = mergeArchiveFromBackup(current, backup.archive);
+  const summary: RestoreSummary = {
+    recipesAdded: merged.recipesAdded,
+    boxesAdded: merged.boxesAdded,
+    photosAdded: 0,
+    photosKept: 0,
+    voiceAdded: 0,
+    voiceKept: 0,
+  };
+
+  // Decide what to add before writing, so a read failure changes nothing.
+  const photosToWrite: PhotoPlan[] = [];
+  const voiceToWrite: VoicePlan[] = [];
+  try {
+    for (const photo of backup.photos) {
+      const existing = await stores.photos.get(photo.recipeId);
+      if (existing) summary.photosKept++;
+      else photosToWrite.push(photo);
+    }
+    const existingVoice = await stores.voice.listAll();
+    const existingIds = new Set(existingVoice.map((n) => n.id));
+    const perRecipe = new Map<string, number>();
+    for (const n of existingVoice) perRecipe.set(n.recipeId, (perRecipe.get(n.recipeId) ?? 0) + 1);
+    for (const note of backup.voiceNotes) {
+      if (existingIds.has(note.id)) {
+        summary.voiceKept++;
+        continue;
+      }
+      const count = perRecipe.get(note.recipeId) ?? 0;
+      if (count >= 6) {
+        summary.voiceKept++;
+        continue;
+      }
+      perRecipe.set(note.recipeId, count + 1);
+      voiceToWrite.push(note);
+    }
+  } catch {
+    return { ok: false, reason: 'Could not read what is already saved on this device. Nothing was changed.' };
+  }
+
+  const writtenPhotos: string[] = [];
+  const writtenVoice: string[] = [];
+  try {
+    // Restore one ZIP entry at a time so a large backup does not keep every photo and voice note in memory.
+    for (const photo of photosToWrite) {
+      const photoEntry = byName.get(photo.path);
+      const photoRead = photoEntry ? await readSourceZipEntry(source, photoEntry) : null;
+      const data = photoRead && photoRead.ok ? photoRead.data : null;
+      if (!data) throw new Error('missing photo');
+      const record: RecipePhotoRecord = {
+        recipeId: photo.recipeId,
+        blob: new Blob([data.slice() as BlobPart], { type: photo.mimeType }),
+        mimeType: photo.mimeType,
+        width: photo.width,
+        height: photo.height,
+        byteSize: data.length,
+        updatedAt: photo.updatedAt,
+      };
+      await stores.photos.put(record);
+      writtenPhotos.push(photo.recipeId);
+    }
+    for (const note of voiceToWrite) {
+      const noteEntry = byName.get(note.path);
+      const noteRead = noteEntry ? await readSourceZipEntry(source, noteEntry) : null;
+      const data = noteRead && noteRead.ok ? noteRead.data : null;
+      if (!data) throw new Error('missing voice');
+      const record: VoiceNoteRecord = {
+        id: note.id,
+        recipeId: note.recipeId,
+        prompt: note.prompt,
+        author: note.author,
+        blob: new Blob([data.slice() as BlobPart], { type: note.mimeType }),
+        mimeType: note.mimeType,
+        durationMs: note.durationMs,
+        createdAt: note.createdAt,
+      };
+      await stores.voice.put(record);
+      writtenVoice.push(note.id);
+    }
+  } catch {
+    const rolledBack = await rollbackAdded(stores, writtenPhotos, writtenVoice);
+    return { ok: false, reason: rollbackMessage('Could not save the restored photos or voice notes.', rolledBack) };
+  }
+  let saved = false;
+  try {
+    saved = saveArchive(merged.state) !== false;
+  } catch {
+    saved = false;
+  }
+  if (!saved) {
+    const rolledBack = await rollbackAdded(stores, writtenPhotos, writtenVoice);
+    return { ok: false, reason: rollbackMessage('Could not save the restored recipes on this device.', rolledBack) };
+  }
+  summary.photosAdded = writtenPhotos.length;
+  summary.voiceAdded = writtenVoice.length;
+  return { ok: true, state: merged.state, summary };
+}
+
 export function describeRestoreSummary(s: RestoreSummary): string {
   const parts = [
     s.recipesAdded + (s.recipesAdded === 1 ? ' recipe' : ' recipes'),
@@ -647,3 +909,6 @@ export function describeRestoreSummary(s: RestoreSummary): string {
   if (s.recipesAdded + s.photosAdded + s.voiceAdded === 0 && kept === 0) text = 'That backup had nothing new to restore.';
   return text;
 }
+
+export { blobByteSource, ZipReadCancelled };
+export type { ZipByteSource };

@@ -200,3 +200,133 @@ export function readZip(bytes: Uint8Array, limits: ZipReadLimits): ZipReadResult
   }
   return { ok: true, entries };
 }
+
+/**
+ * Random-access view of a ZIP, such as a picked File. Only the requested byte ranges
+ * are read, so a large backup never has to be held in memory as one buffer.
+ */
+export interface ZipByteSource {
+  size: number;
+  read(start: number, end: number): Promise<Uint8Array>;
+}
+
+export function blobByteSource(blob: Blob): ZipByteSource {
+  return {
+    size: blob.size,
+    async read(start: number, end: number) {
+      const from = Math.max(0, Math.min(start, blob.size));
+      const to = Math.max(from, Math.min(end, blob.size));
+      return new Uint8Array(await blob.slice(from, to).arrayBuffer());
+    },
+  };
+}
+
+export class ZipReadCancelled extends Error {
+  constructor() {
+    super('Backup check cancelled');
+    this.name = 'ZipReadCancelled';
+  }
+}
+
+function checkCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new ZipReadCancelled();
+}
+
+async function readExact(source: ZipByteSource, start: number, end: number): Promise<Uint8Array | null> {
+  if (start < 0 || end > source.size || end < start) return null;
+  const data = await source.read(start, end);
+  return data.byteLength === end - start ? data : null;
+}
+
+/** Same checks as indexZip, reading only the end record, the directory, and each local header. */
+export async function indexZipFromSource(
+  source: ZipByteSource,
+  limits: ZipReadLimits,
+  signal?: AbortSignal
+): Promise<ZipIndexResult> {
+  const bad = (reason: string): ZipIndexResult => ({ ok: false, reason });
+  checkCancelled(signal);
+  if (source.size < 22) return bad('That file is not a HearthBox ZIP backup.');
+  const tailStart = Math.max(0, source.size - 22 - 0xffff);
+  const tail = await readExact(source, tailStart, source.size);
+  if (!tail) return bad('That backup file is damaged.');
+  const tv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+  let eocdInTail = -1;
+  for (let i = tail.length - 22; i >= 0; i--) {
+    if (tv.getUint32(i, true) === 0x06054b50) {
+      eocdInTail = i;
+      break;
+    }
+  }
+  if (eocdInTail < 0) return bad('That file is not a HearthBox ZIP backup.');
+  const eocd = tailStart + eocdInTail;
+  const count = tv.getUint16(eocdInTail + 10, true);
+  const centralSize = tv.getUint32(eocdInTail + 12, true);
+  const centralOffset = tv.getUint32(eocdInTail + 16, true);
+  if (count === 0xffff || centralOffset === 0xffffffff) return bad('ZIP64 backups are not supported.');
+  if (count > limits.maxEntries) return bad('That backup has too many files (' + count + '). The limit is ' + limits.maxEntries + '.');
+  if (centralOffset + centralSize > eocd) return bad('That backup file is damaged.');
+
+  // Read through the end of the file, as the in-memory reader bounds names by the file length.
+  const central = await readExact(source, centralOffset, source.size);
+  if (!central) return bad('That backup file is damaged.');
+  const view = new DataView(central.buffer, central.byteOffset, central.byteLength);
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const entries: ZipEntryIndex[] = [];
+  const seen = new Set<string>();
+  let total = 0;
+  let p = 0;
+  for (let i = 0; i < count; i++) {
+    checkCancelled(signal);
+    if (p + 46 > central.length || view.getUint32(p, true) !== 0x02014b50) return bad('That backup file is damaged.');
+    const flags = view.getUint16(p + 8, true);
+    const method = view.getUint16(p + 10, true);
+    const crc = view.getUint32(p + 16, true);
+    const compSize = view.getUint32(p + 20, true);
+    const size = view.getUint32(p + 24, true);
+    const nameLen = view.getUint16(p + 28, true);
+    const extraLen = view.getUint16(p + 30, true);
+    const commentLen = view.getUint16(p + 32, true);
+    const localOffset = view.getUint32(p + 42, true);
+    if (p + 46 + nameLen > central.length) return bad('That backup file is damaged.');
+    const name = decoder.decode(central.subarray(p + 46, p + 46 + nameLen));
+    p += 46 + nameLen + extraLen + commentLen;
+
+    if (flags & 0x1) return bad('Encrypted backups are not supported.');
+    if (method !== 0) return bad('That backup uses compression HearthBox cannot read. Create a new backup from HearthBox.');
+    if (compSize !== size || size === 0xffffffff) return bad('That backup file is damaged.');
+    if (!isSafeZipName(name)) return bad('That backup contains an unsafe file name.');
+    if (seen.has(name)) return bad('That backup contains duplicate files.');
+    seen.add(name);
+    if (size > limits.maxEntryBytes) return bad('A file inside that backup is too large.');
+    total += size;
+    if (total > limits.maxTotalBytes) return bad('That backup is too large to restore on this phone.');
+
+    if (localOffset + 30 > source.size) return bad('That backup file is damaged.');
+    const local = await readExact(source, localOffset, localOffset + 30);
+    if (!local) return bad('That backup file is damaged.');
+    const lv = new DataView(local.buffer, local.byteOffset, local.byteLength);
+    if (lv.getUint32(0, true) !== 0x04034b50) return bad('That backup file is damaged.');
+    const lNameLen = lv.getUint16(26, true);
+    const lExtraLen = lv.getUint16(28, true);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    if (dataStart + size > centralOffset) return bad('That backup file is damaged.');
+    entries.push({ name, dataStart, size, crc });
+  }
+  return { ok: true, entries };
+}
+
+/** Read one entry from the source and check its checksum. Only that entry is held in memory. */
+export async function readSourceZipEntry(
+  source: ZipByteSource,
+  entry: ZipEntryIndex,
+  signal?: AbortSignal
+): Promise<{ ok: true; data: Uint8Array } | { ok: false; reason: string }> {
+  checkCancelled(signal);
+  const data = await readExact(source, entry.dataStart, entry.dataStart + entry.size);
+  checkCancelled(signal);
+  if (!data || crc32(data) !== entry.crc) {
+    return { ok: false, reason: 'That backup file is damaged (checksum mismatch).' };
+  }
+  return { ok: true, data };
+}

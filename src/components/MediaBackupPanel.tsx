@@ -3,10 +3,11 @@ import { Archive, Upload } from 'lucide-react';
 import type { HearthBoxState } from '../data/seedArchive';
 import {
   zipRestoreLimitBytes,
-  readFileInSlices,
+  blobByteSource,
+  ZipReadCancelled,
   createMediaZipBackup,
   describeRestoreSummary,
-  restoreMediaZipBackup,
+  restoreMediaZipBackupFromSource,
 } from '../utils/mediaBackup';
 import { notifyVoiceNotesChanged } from '../utils/voiceNotes';
 
@@ -25,8 +26,12 @@ function formatMb(bytes: number): string {
 
 export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackupPanelProps) {
   const [status, setStatus] = useState<Status>({ kind: 'idle', text: '' });
-  const [pending, setPending] = useState<{ name: string; bytes: Uint8Array } | null>(null);
+  // The picked file is kept as-is. The ZIP directory and each entry are read from it on demand,
+  // so a large backup is never held in memory as one buffer.
+  const [pending, setPending] = useState<{ name: string; file: File } | null>(null);
+  const [checking, setChecking] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const checkRef = useRef<AbortController | null>(null);
   const busy = status.kind === 'working';
 
   async function handleZipBackup() {
@@ -59,19 +64,22 @@ export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackup
     const limit = zipRestoreLimitBytes();
     if (file.size > limit) {
       setStatus({ kind: 'error', text: 'That backup is over ' + Math.round(limit / (1024 * 1024)) + ' MB, too large to restore on this device.' });
+      if (fileRef.current) fileRef.current.value = '';
       return;
     }
+    const controller = new AbortController();
+    checkRef.current = controller;
+    setChecking(true);
     setStatus({ kind: 'working', text: 'Checking the backup…' });
     try {
-      // Read in slices so low-memory phones don't hold a second full copy of the file.
-      const bytes = await readFileInSlices(file);
-      const { scanMediaZipBackup } = await import('../utils/mediaBackup');
-      const parsed = scanMediaZipBackup(bytes, limit);
+      const { scanMediaZipBackupFromSource } = await import('../utils/mediaBackup');
+      const parsed = await scanMediaZipBackupFromSource(blobByteSource(file), limit, controller.signal);
+      if (controller.signal.aborted) throw new ZipReadCancelled();
       if (!parsed.ok) {
         setStatus({ kind: 'error', text: parsed.reason });
         return;
       }
-      setPending({ name: file.name, bytes });
+      setPending({ name: file.name, file });
       setStatus({
         kind: 'idle',
         text:
@@ -79,17 +87,36 @@ export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackup
           parsed.backup.voiceNotes.length + (parsed.backup.voiceNotes.length === 1 ? ' voice note' : ' voice notes') +
           ' from ' + file.name + '. Nothing already on this phone will be deleted or replaced.',
       });
-    } catch {
-      setStatus({ kind: 'error', text: 'Could not read that file. Choose the HearthBox ZIP backup again.' });
+    } catch (err) {
+      if (controller.signal.aborted || err instanceof ZipReadCancelled) {
+        setStatus({ kind: 'idle', text: 'Check cancelled. Nothing was changed. Choose a ZIP backup when you are ready.' });
+      } else {
+        setStatus({ kind: 'error', text: 'Could not read that file. Choose the HearthBox ZIP backup again.' });
+      }
     } finally {
+      if (checkRef.current === controller) checkRef.current = null;
+      setChecking(false);
       if (fileRef.current) fileRef.current.value = '';
     }
+  }
+
+  function cancelCheck() {
+    checkRef.current?.abort();
   }
 
   async function confirmRestore() {
     if (!pending) return;
     setStatus({ kind: 'working', text: 'Restoring…' });
-    const result = await restoreMediaZipBackup(pending.bytes, state);
+    let result;
+    try {
+      result = await restoreMediaZipBackupFromSource(blobByteSource(pending.file), state);
+    } catch {
+      setPending(null);
+      const reason = 'Could not read that file. Choose the HearthBox ZIP backup again.';
+      setStatus({ kind: 'error', text: reason });
+      onToast('error', reason);
+      return;
+    }
     setPending(null);
     if (!result.ok) {
       setStatus({ kind: 'error', text: result.reason });
@@ -157,6 +184,16 @@ export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackup
           <Upload className="h-4 w-4 text-[#B8502A]" aria-hidden="true" />
           Choose ZIP backup to restore
         </button>
+        {checking && (
+          <button
+            type="button"
+            onClick={cancelCheck}
+            className="inline-flex min-h-[44px] w-full items-center justify-center rounded-xl border border-[#E8DDD0] bg-white px-3 text-xs font-bold text-[#2C221E]"
+            data-testid="zip-check-cancel"
+          >
+            Cancel check
+          </button>
+        )}
       </div>
       {pending && (
         <div className="mt-3 flex flex-wrap gap-2">

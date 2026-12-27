@@ -18,6 +18,7 @@ import { CookModeModal } from '../components/CookModeModal';
 import { RecipePhotoCard } from '../components/RecipePhotoCard';
 import { VoiceMemoryNotes } from '../components/VoiceMemoryNotes';
 import { GroceryListPanel } from '../components/GroceryListPanel';
+import { DinnerTimelinePanel } from '../components/DinnerTimelinePanel';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../components/StateViews';
 import {
   ELDER_MEMORY_PROMPTS,
@@ -397,6 +398,8 @@ export function FamilyBoxPage({
       </div>
 
       <GroceryListPanel recipes={boxRecipes} />
+
+      <DinnerTimelinePanel recipes={boxRecipes} />
 
       {/* Recipe List (4 states: Loading, Empty, Recipes) */}
       {loadingSwitch ? (
