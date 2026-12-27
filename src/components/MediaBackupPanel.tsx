@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Archive, Upload } from 'lucide-react';
 import type { HearthBoxState } from '../data/seedArchive';
 import {
-  ZIP_BACKUP_MAX_FILE_BYTES,
+  zipRestoreLimitBytes,
   createMediaZipBackup,
   describeRestoreSummary,
   restoreMediaZipBackup,
@@ -55,15 +55,16 @@ export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackup
   async function handleFile(file: File | undefined) {
     if (!file) return;
     setPending(null);
-    if (file.size > ZIP_BACKUP_MAX_FILE_BYTES) {
-      setStatus({ kind: 'error', text: 'That backup is over 150 MB, too large to restore on this phone.' });
+    const limit = zipRestoreLimitBytes();
+    if (file.size > limit) {
+      setStatus({ kind: 'error', text: 'That backup is over ' + Math.round(limit / (1024 * 1024)) + ' MB, too large to restore on this device.' });
       return;
     }
     setStatus({ kind: 'working', text: 'Checking the backup…' });
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const { parseMediaZipBackup } = await import('../utils/mediaBackup');
-      const parsed = parseMediaZipBackup(bytes);
+      const { scanMediaZipBackup } = await import('../utils/mediaBackup');
+      const parsed = scanMediaZipBackup(bytes, limit);
       if (!parsed.ok) {
         setStatus({ kind: 'error', text: parsed.reason });
         return;
@@ -117,6 +118,10 @@ export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackup
       <p className="mt-1 text-xs leading-relaxed text-[#6E5D55]">
         Handwritten photos and elder voice notes live only on this phone. Download one ZIP backup that includes them,
         then restore it on the new phone. Restoring only adds what is missing.
+      </p>
+      <p className="mt-1 text-xs leading-relaxed text-[#6E5D55]" data-testid="media-backup-privacy">
+        The ZIP includes your guest-link tokens, so anyone you give the file to could open those family links. Keep it private.
+        Gift voucher codes are left out of the ZIP.
       </p>
       <div className="mt-3 flex flex-col gap-2">
         <button

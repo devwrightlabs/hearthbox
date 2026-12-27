@@ -106,11 +106,21 @@ export function buildZip(entries: ZipEntryInput[]): Uint8Array {
 
 export type ZipReadResult = { ok: true; entries: ZipEntry[] } | { ok: false; reason: string };
 
-export function readZip(bytes: Uint8Array, limits: ZipReadLimits): ZipReadResult {
-  const bad = (reason: string): ZipReadResult => ({ ok: false, reason });
+/** Location of one stored ZIP entry. The payload is not copied until it is read. */
+export interface ZipEntryIndex {
+  name: string;
+  dataStart: number;
+  size: number;
+  crc: number;
+}
+
+export type ZipIndexResult = { ok: true; entries: ZipEntryIndex[] } | { ok: false; reason: string };
+
+/** Read the ZIP directory only. Entry payloads stay in the original file bytes. */
+export function indexZip(bytes: Uint8Array, limits: ZipReadLimits): ZipIndexResult {
+  const bad = (reason: string): ZipIndexResult => ({ ok: false, reason });
   if (bytes.length < 22) return bad('That file is not a HearthBox ZIP backup.');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  // Find EOCD within the last 64 KB (comment length is 16-bit).
   let eocd = -1;
   const start = Math.max(0, bytes.length - 22 - 0xffff);
   for (let i = bytes.length - 22; i >= start; i--) {
@@ -128,7 +138,7 @@ export function readZip(bytes: Uint8Array, limits: ZipReadLimits): ZipReadResult
   if (centralOffset + centralSize > eocd) return bad('That backup file is damaged.');
 
   const decoder = new TextDecoder('utf-8', { fatal: false });
-  const entries: ZipEntry[] = [];
+  const entries: ZipEntryIndex[] = [];
   const seen = new Set<string>();
   let total = 0;
   let p = centralOffset;
@@ -162,9 +172,31 @@ export function readZip(bytes: Uint8Array, limits: ZipReadLimits): ZipReadResult
     const lExtraLen = view.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + lNameLen + lExtraLen;
     if (dataStart + size > centralOffset) return bad('That backup file is damaged.');
-    const data = bytes.slice(dataStart, dataStart + size);
-    if (crc32(data) !== crc) return bad('That backup file is damaged (checksum mismatch).');
-    entries.push({ name, data });
+    entries.push({ name, dataStart, size, crc });
+  }
+  return { ok: true, entries };
+}
+
+/** View of one entry, checked against its checksum. Does not copy the payload. */
+export function readIndexedZipEntry(
+  bytes: Uint8Array,
+  entry: ZipEntryIndex
+): { ok: true; data: Uint8Array } | { ok: false; reason: string } {
+  const data = bytes.subarray(entry.dataStart, entry.dataStart + entry.size);
+  if (data.length !== entry.size || crc32(data) !== entry.crc) {
+    return { ok: false, reason: 'That backup file is damaged (checksum mismatch).' };
+  }
+  return { ok: true, data };
+}
+
+export function readZip(bytes: Uint8Array, limits: ZipReadLimits): ZipReadResult {
+  const indexed = indexZip(bytes, limits);
+  if (!indexed.ok) return indexed;
+  const entries: ZipEntry[] = [];
+  for (const entry of indexed.entries) {
+    const read = readIndexedZipEntry(bytes, entry);
+    if (!read.ok) return read;
+    entries.push({ name: entry.name, data: read.data.slice() });
   }
   return { ok: true, entries };
 }
