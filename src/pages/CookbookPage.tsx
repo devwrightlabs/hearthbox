@@ -2,6 +2,8 @@ import { Award, Download, Printer, Sparkles } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import type { HearthBoxState } from '../data/seedArchive';
 import { RecipePhotoCard } from '../components/RecipePhotoCard';
+import { VoiceMemoryNotes } from '../components/VoiceMemoryNotes';
+import { DEVICE_LOCAL_MEDIA_NOTICE } from '../utils/voiceNotes';
 import { hasCookbookPack, serializeArchiveBackup } from '../utils/archiveStore';
 import { formatPiOnly, PEGPAY_PRODUCTS } from '../utils/pegpay';
 
@@ -70,6 +72,14 @@ export function CookbookPage({ state, onOpenCheckout, onToast }: CookbookPagePro
         )}
       </div>
 
+      <p
+        className="no-print rounded-2xl border border-[#E8DDD0] bg-[#FFFDF9] p-3 text-xs leading-relaxed text-[#6E5D55]"
+        data-testid="backup-device-local-note"
+      >
+        <span className="font-bold text-[#2C221E]">Backup / Restore: </span>
+        {DEVICE_LOCAL_MEDIA_NOTICE} Keep this phone, or download each photo and voice note, before switching devices.
+      </p>
+
       {/* Editorial Cover Page */}
       <section className="print-break-after rounded-[28px] border-2 border-[#D8C7B4] bg-[#FFFDF9] p-6 text-center shadow-sm">
         <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#B8502A]">
@@ -137,6 +147,8 @@ export function CookbookPage({ state, onOpenCheckout, onToast }: CookbookPagePro
               </div>
 
               <RecipePhotoCard recipeId={recipe.id} recipeTitle={recipe.title} variant="cookbook" />
+
+              <VoiceMemoryNotes recipeId={recipe.id} recipeTitle={recipe.title} variant="cookbook" />
 
               {recipe.storySnippet && (
                 <p className="font-editorial mt-3 rounded-2xl bg-[#FBF7F0] p-3 text-xs italic leading-relaxed text-[#5D4C44]">
