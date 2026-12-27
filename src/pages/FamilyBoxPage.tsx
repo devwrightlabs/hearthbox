@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { CookModeModal } from '../components/CookModeModal';
 import { RecipePhotoCard } from '../components/RecipePhotoCard';
+import { VoiceMemoryNotes } from '../components/VoiceMemoryNotes';
+import { GroceryListPanel } from '../components/GroceryListPanel';
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../components/StateViews';
 import {
   ELDER_MEMORY_PROMPTS,
@@ -394,6 +396,8 @@ export function FamilyBoxPage({
         ))}
       </div>
 
+      <GroceryListPanel recipes={boxRecipes} />
+
       {/* Recipe List (4 states: Loading, Empty, Recipes) */}
       {loadingSwitch ? (
         <LoadingSkeleton rows={3} />
@@ -722,6 +726,8 @@ export function FamilyBoxPage({
                 </button>
               </form>
             </div>
+
+            <VoiceMemoryNotes recipeId={selectedRecipe.id} recipeTitle={selectedRecipe.title} />
           </div>
         </div>
       )}

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { HeirloomRecipe } from '../data/seedArchive';
 import { formatTimer, scaleIngredientLine } from '../utils/recipeTools';
+import { primaryStepDuration } from '../utils/stepTimers';
 import {
   isScreenWakeLockSupported,
   releaseScreenWakeLock,
@@ -131,6 +132,7 @@ export function CookModeModal({
 
   const totalSteps = Math.max(1, recipe.steps.length);
   const currentStep = recipe.steps[stepIdx] ?? 'Serve warm and enjoy together.';
+  const stepDuration = primaryStepDuration(currentStep);
   const scaledServings = Math.max(1, Math.round(recipe.servings * scaleFactor));
 
   return (
@@ -213,6 +215,20 @@ export function CookModeModal({
               </button>
             ))}
           </div>
+          {stepDuration && tab === 'steps' && (
+            <button
+              type="button"
+              onClick={() => {
+                setRunning(false);
+                setTimerSec(stepDuration.seconds);
+              }}
+              data-testid="step-timer-suggest"
+              className="mt-2 inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-[#F3C969]/60 bg-[#F3C969]/15 px-3 text-xs font-bold text-[#F3C969]"
+            >
+              <Timer className="h-4 w-4" aria-hidden="true" />
+              Set timer to this step: {stepDuration.label}
+            </button>
+          )}
         </div>
 
 
