@@ -63,8 +63,8 @@ export function MediaBackupPanel({ state, onRestoreState, onToast }: MediaBackup
     setStatus({ kind: 'working', text: 'Checking the backup…' });
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const { parseMediaZipBackup } = await import('../utils/mediaBackup');
-      const parsed = parseMediaZipBackup(bytes, limit);
+      const { scanMediaZipBackup } = await import('../utils/mediaBackup');
+      const parsed = scanMediaZipBackup(bytes, limit);
       if (!parsed.ok) {
         setStatus({ kind: 'error', text: parsed.reason });
         return;

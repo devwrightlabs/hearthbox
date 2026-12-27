@@ -208,13 +208,14 @@ describe('ZIP backup follow-ups', () => {
     assert.equal(s.giftVouchers.length, 1, 'local vouchers are untouched');
   });
 
-  it('uses a lower restore limit on phones', async () => {
+  it('lets phones restore backups up to the same 150 MB limit used to create them', async () => {
     const { zipRestoreLimitBytes, ZIP_BACKUP_PHONE_MAX_FILE_BYTES, ZIP_BACKUP_MAX_FILE_BYTES } = await import('../utils/mediaBackup.ts');
-    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile' }), ZIP_BACKUP_PHONE_MAX_FILE_BYTES);
-    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile' }), ZIP_BACKUP_PHONE_MAX_FILE_BYTES);
-    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)', coarsePointer: true }), ZIP_BACKUP_PHONE_MAX_FILE_BYTES);
+    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile' }), ZIP_BACKUP_MAX_FILE_BYTES);
+    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile' }), ZIP_BACKUP_MAX_FILE_BYTES);
+    assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)', coarsePointer: true }), ZIP_BACKUP_MAX_FILE_BYTES);
     assert.equal(zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', coarsePointer: false, width: 1440 }), ZIP_BACKUP_MAX_FILE_BYTES);
-    assert.ok(ZIP_BACKUP_PHONE_MAX_FILE_BYTES < ZIP_BACKUP_MAX_FILE_BYTES);
+    assert.equal(ZIP_BACKUP_PHONE_MAX_FILE_BYTES, ZIP_BACKUP_MAX_FILE_BYTES);
+    assert.equal(ZIP_BACKUP_MAX_FILE_BYTES, 150 * 1024 * 1024);
 
     const backup = await createMediaZipBackup(state(), { photos: createMemoryPhotoStore(), voice: createMemoryVoiceStore() });
     if (!backup.ok) throw new Error('backup failed');
@@ -223,5 +224,73 @@ describe('ZIP backup follow-ups', () => {
     assert.equal(tooBigForPhone.ok, false);
     if (!tooBigForPhone.ok) assert.match(tooBigForPhone.reason, /too large to restore/);
     assert.equal(parseMediaZipBackup(bytes, bytes.length).ok, true);
+  });
+});
+
+
+describe('Phone restore of backups over 50 MB', () => {
+  it('restores a backup over 50 MB on a phone', async () => {
+    const { zipRestoreLimitBytes } = await import('../utils/mediaBackup.ts');
+    const phoneLimit = zipRestoreLimitBytes({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile' });
+    const chunk = 20 * 1024 * 1024;
+    const jpeg = new Uint8Array(chunk);
+    jpeg[0] = 0xff; jpeg[1] = 0xd8; jpeg[2] = 0xff; jpeg[3] = 0xe0;
+    const photos = ['rec-big-a', 'rec-big-b', 'rec-big-c'].map((recipeId) => ({
+      recipeId,
+      blob: new Blob([jpeg], { type: 'image/jpeg' }),
+      mimeType: 'image/jpeg',
+      width: 800,
+      height: 600,
+      byteSize: jpeg.length,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    }));
+    const backup = await createMediaZipBackup(state(), { photos: createMemoryPhotoStore(photos), voice: createMemoryVoiceStore() });
+    assert.equal(backup.ok, true);
+    if (!backup.ok) return;
+    assert.ok(backup.bytes > 50 * 1024 * 1024, 'backup is over 50 MB');
+    assert.ok(backup.bytes <= phoneLimit, 'backup is within the phone restore limit');
+    const bytes = new Uint8Array(await backup.blob.arrayBuffer());
+    const dst = { photos: createMemoryPhotoStore(), voice: createMemoryVoiceStore() };
+    const restored = await restoreMediaZipBackup(bytes, state(), dst, () => true, phoneLimit);
+    assert.equal(restored.ok, true);
+    if (!restored.ok) return;
+    assert.equal(restored.summary.photosAdded, 3);
+    for (const id of ['rec-big-a', 'rec-big-b', 'rec-big-c']) {
+      const saved = await dst.photos.get(id);
+      assert.ok(saved);
+      assert.equal(saved!.blob.size, chunk);
+    }
+  });
+
+  it('says when rollback could not remove restored media', async () => {
+    const src = { photos: createMemoryPhotoStore([photo('rec-a'), photo('rec-b')]), voice: createMemoryVoiceStore([note('vn1', 'rec-a')]) };
+    const backup = await createMediaZipBackup(state(), src);
+    if (!backup.ok) throw new Error('backup failed');
+    const bytes = new Uint8Array(await backup.blob.arrayBuffer());
+    const photos = createMemoryPhotoStore();
+    let puts = 0;
+    const flaky = {
+      ...photos,
+      put: async (rec: RecipePhotoRecord) => {
+        puts++;
+        if (puts === 2) throw new Error('quota');
+        await photos.put(rec);
+      },
+      delete: async () => { throw new Error('delete failed'); },
+    };
+    const voice = createMemoryVoiceStore();
+    const res = await restoreMediaZipBackup(bytes, state(), { photos: flaky, voice });
+    assert.equal(res.ok, false);
+    if (res.ok) return;
+    assert.doesNotMatch(res.reason, /Nothing was changed/);
+    assert.match(res.reason, /could not be removed/);
+    assert.equal((await photos.listIds()).length, 1);
+  });
+
+  it('shows an error when an ordinary edit cannot be saved', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+    assert.equal(src.includes('if (!saveArchiveState(archive))'), true);
+    assert.match(src, /Could not save your changes on this device/);
   });
 });

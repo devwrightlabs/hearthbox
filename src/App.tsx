@@ -35,7 +35,9 @@ export function App() {
   const [sealTargetRecipe, setSealTargetRecipe] = useState<HeirloomRecipe | null>(null);
 
   useEffect(() => {
-    saveArchiveState(archive);
+    if (!saveArchiveState(archive)) {
+      showToast('error', 'Could not save your changes on this device. Free up storage, then try again. You can also download a backup.');
+    }
   }, [archive]);
 
   function showToast(kind: 'success' | 'error', text: string) {
