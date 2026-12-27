@@ -90,6 +90,32 @@ function currentDeviceHints(): DeviceHints {
 }
 
 /** Restore size limit for this device. Phones and desktops both accept backups up to 150 MB. */
+/** Size of each slice read from a chosen backup file. Keeps the temporary read buffer small on low-memory phones. */
+export const ZIP_READ_SLICE_BYTES = 1024 * 1024;
+
+/**
+ * Read a chosen backup file in slices into one buffer, instead of loading the whole file
+ * with arrayBuffer() (which briefly holds a second full copy). The result is byte-identical,
+ * so existing backups up to 150 MB scan and restore exactly as before.
+ */
+export async function readFileInSlices(
+  file: Blob,
+  sliceBytes: number = ZIP_READ_SLICE_BYTES
+): Promise<Uint8Array> {
+  const size = file.size;
+  const out = new Uint8Array(size);
+  const step = Math.max(1, Math.floor(sliceBytes));
+  for (let offset = 0; offset < size; offset += step) {
+    const end = Math.min(offset + step, size);
+    const chunk = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+    if (chunk.byteLength !== end - offset) {
+      throw new Error('The backup file changed while it was being read.');
+    }
+    out.set(chunk, offset);
+  }
+  return out;
+}
+
 export function zipRestoreLimitBytes(hints: DeviceHints = currentDeviceHints()): number {
   void hints;
   return ZIP_BACKUP_MAX_FILE_BYTES;
